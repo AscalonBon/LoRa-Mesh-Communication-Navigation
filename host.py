@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """
-Laptop side of the ESP32 LoRa-mesh + PDR demo.
-
 The ESP32 does the real computing (step detection, heading, step length, LoRa
 time-on-air, mesh flooding/relay logic). This program only plays "the world":
   * a simulated walker produces IMU samples (the WROOM has no IMU)
@@ -12,6 +10,7 @@ Everything the ESP32 reports is read back over USB serial and judged against tru
 Usage:
   python host.py --port COM5            # real ESP32 (Linux: /dev/ttyUSB0)
   python host.py --native ./fw_native   # same firmware core compiled on the PC
+  python host.py --python               # pure-Python port, no board and no compiler
 """
 import argparse, heapq, math, queue, random, subprocess, sys, threading, time
 
@@ -87,6 +86,24 @@ class Link:
         self.alive = False
         if self.p:
             self.p.terminate()
+
+
+class PyLink:
+    """Drop-in replacement for Link that runs the Python firmware port in-process."""
+    def __init__(self):
+        from fw_python import PyNode
+        self.node = PyNode()
+        self.node.emit("# Python port of the ESP32 firmware logic (no board attached)")
+
+    def send(self, line):
+        self.node.handle_line(line)
+
+    def drain(self):
+        out, self.node.out = self.node.out, []
+        return out
+
+    def close(self):
+        pass
 
 
 # ------------------------------------------------------------ simulated walker (truth + fake IMU)
@@ -271,16 +288,16 @@ def report(w, walker, out, show):
     rms = math.sqrt(sum(e * e for e in w.pos_err) / max(len(w.pos_err), 1))
     sent = [m for m in MESSAGES if m[1] != 255]
     print("\n================ RESULTS ================")
-    print("PEDESTRIAN DEAD-RECKONING (computed on ESP32)")
+    print(f"PEDESTRIAN DEAD-RECKONING (computed by {w.who})")
     print(f"  steps detected      : {len(w.path)}  (true: 112)")
     print(f"  distance walked     : est {est_dist:.1f} m  vs true {walker.dist:.1f} m")
     print(f"  loop-closure error  : {closure:.2f} m  ({100 * closure / max(est_dist, 1e-9):.1f}% of distance)")
     print(f"  position error RMS  : {rms:.2f} m   max {max(w.pos_err, default=0):.2f} m")
-    print("LORA (airtime computed on ESP32)")
+    print(f"LORA (airtime computed by {w.who})")
     print(f"  SF{w.sf}: range ~{max_range(w.sf):.0f} m in this channel model, "
           f"airtime of a 20-byte frame {toa_ms(20, w.sf):.1f} ms")
     print(f"  ESP32 airtime vs reference formula: max diff {w.toa_diff:.3f} ms; duty cycle {w.duty:.2f}% (EU limit 1%)")
-    print("MESH (routing logic runs on ESP32, other nodes emulated)")
+    print(f"MESH (routing logic runs on {w.who}, other nodes emulated)")
     if w.counters:
         tx, rx, dup, dl, rl = w.counters
         print(f"  ESP32 counters      : tx {tx}, rx {rx}, duplicates dropped {dup}, delivered {dl}, relayed {rl}")
@@ -307,7 +324,7 @@ def report(w, walker, out, show):
     a1.plot(ex, ey, "-o", ms=2, color="tab:blue", label="ESP32 PDR estimate")
     a1.plot(0, 0, "g^", ms=10, label="start")
     a1.set_aspect("equal"); a1.grid(alpha=.3); a1.legend(loc="center")
-    a1.set_title(f"PDR on ESP32: closure error {closure:.2f} m ({100 * closure / max(est_dist, 1e-9):.1f}%)")
+    a1.set_title(f"PDR ({w.who}): closure error {closure:.2f} m ({100 * closure / max(est_dist, 1e-9):.1f}%)")
     a1.set_xlabel("east (m)"); a1.set_ylabel("north (m)")
 
     r = max_range(w.sf)
@@ -346,20 +363,22 @@ MESSAGES = [(6, 4, "hello node 4"), (20, 255, "check-in all stations"),
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port"); ap.add_argument("--native")
+    ap.add_argument("--python", action="store_true", help="run the pure-Python firmware port (no board)")
     ap.add_argument("--speed", type=float, default=None, help="sim speed vs real time")
     ap.add_argument("--sf", type=int, default=7, choices=sorted(SENS))
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", default="report.png"); ap.add_argument("--no-show", action="store_true")
     ap.add_argument("--live", action="store_true", help="live path plot while running")
     a = ap.parse_args()
-    if not a.port and not a.native:
-        sys.exit("give --port COMx (real ESP32) or --native ./fw_native (PC test build)")
+    if not (a.port or a.native or a.python):
+        sys.exit("give --python (no board), --port COMx (real ESP32) or --native ./fw_native")
     random.seed(a.seed)
-    speed = a.speed or (25.0 if a.native else 1.0)
+    speed = a.speed or (25.0 if (a.native or a.python) else 1.0)
 
-    link = Link(a.port, a.native)
+    link = PyLink() if a.python else Link(a.port, a.native)
     w = World(link, a.sf)
     w.native = bool(a.native)
+    w.who = "the ESP32" if a.port else ("the firmware core (PC build)" if a.native else "the Python firmware port")
     walker = Walker(); w.walker = walker
     link.send(f"CFG,{a.sf}")
 
